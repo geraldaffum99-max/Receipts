@@ -211,6 +211,11 @@ td small{display:block;font-size:.8rem;color:var(--muted)}
 #hist-me .f{margin-bottom:8px}
 .seg[data-stamp] button+button{border-left:1.5px solid var(--blue)}
 .ministamp{display:inline-block;margin:0 6px 0 0}
+.quick{display:flex;gap:22px;margin:0 0 12px}
+.quick .link{min-height:44px}
+a.asbtn{text-align:center;text-decoration:none}
+#send-slot:empty{display:none}
+#send-slot{padding:4px 0 14px;border-bottom:1px solid var(--rule)}
 </style>
 </head>
 <body>
@@ -717,6 +722,7 @@ function kB(r, e) {
      docs: s.docs.map(function(i) {
       return {
        id: i.id,
+       pending: !!(i.metadata && i.metadata.hasPendingWrites),
        data: function() {
         return i.data()
        }
@@ -752,6 +758,9 @@ var rr = {
    return {
     set: function(e) {
      return LB(hT(wa(ss, r), e))
+    },
+    put: function(e) {
+     return hT(wa(ss, r), e)
     },
     update: function(e) {
      return LB(dT(wa(ss, r), e))
@@ -905,17 +914,104 @@ async function _P(r) {
  await Kt.doc("items/" + r).delete()
 }
 async function GB(r) {
- await Kt.doc("receipts/" + r.id).set(IT(r))
+ var e = IT(r);
+ e.rev = Date.now();
+ e.ts && e.ts < Date.now() - 12096e5 && (e.late = Date.now());
+ ssvOut[r.id] = {
+  body: e,
+  at: Date.now(),
+  bad: !1
+ }, ssvOutSave(), ssvSend(r.id)
 }
+// Safety copy: a receipt stays on this phone until the shop records confirm they have it.
+var ssvOut = {},
+ ssvBusy = {},
+ ssvPend = {},
+ lateC = new Map,
+ ssvLimit = 1e3,
+ ssvFull = !1,
+ ssvRecUnsub = null,
+ ssvLoadingMore = !1;
+try {
+ ssvOut = JSON.parse(window.localStorage.getItem("ssv_out") || "{}") || {}
+} catch (r) {
+ ssvOut = {}
+}
+
+function ssvOutSave() {
+ try {
+  window.localStorage.setItem("ssv_out", JSON.stringify(ssvOut))
+ } catch (r) {}
+}
+
+function ssvSend(r) {
+ var e = ssvOut[r];
+ if (e) {
+  ssvBusy[r] = e;
+  var t = function(n) {
+   ssvBusy[r] === e && delete ssvBusy[r], n && ssvOut[r] === e && (e.bad || (e.bad = !0, Bi(n)), ssvOutSave()), ET(), xt()
+  };
+  try {
+   Kt.doc("receipts/" + r).put(e.body).then(function() {
+    ssvOut[r] === e && (delete ssvOut[r], ssvOutSave()), t()
+   }, t)
+  } catch (n) {
+   t(n)
+  }
+ }
+}
+
+function ssvFlush() {
+ he.mode === "cloud" && he.receiptsReady && Object.keys(ssvOut).forEach(function(r) {
+  if (!ssvBusy[r]) {
+   var e = aC.get(r) || oC.get(r) || lateC.get(r),
+    t = ssvOut[r].body.rev || 0;
+   e && !ssvPend[r] && Math.max(e.rev || 0, e.edited || 0) >= t ? (delete ssvOut[r], ssvOutSave(), ET(), xt()) : ssvSend(r)
+  }
+ })
+}
+
+function ssvWaiting() {
+ return Object.keys(ssvOut).filter(function(r) {
+  return ssvOut[r].bad || Date.now() - ssvOut[r].at > 2e4
+ }).length
+}
+
+function ssvCutoff() {
+ var r = new Date,
+  e = r.getDate();
+ return r.setHours(0, 0, 0, 0), r.setDate(1), r.setMonth(r.getMonth() - 3), r.setDate(Math.min(e, new Date(r.getFullYear(), r.getMonth() + 1, 0).getDate())), r
+}
+
+function ssvMore() {
+ return !ssvFull || ssvLoadingMore ? !1 : (ssvLoadingMore = !0, ssvLimit += 1e3, ssvListen(), !0)
+}
+window.addEventListener("online", ssvFlush);
+setInterval(function() {
+ Object.keys(ssvOut).length && (ssvFlush(), xt())
+}, 3e4);
+try {
+ navigator.storage && navigator.storage.persist && navigator.storage.persist().catch(function() {})
+} catch (r) {}
 
 function ET() {
  var r = new Map;
  oC.forEach(function(e, t) {
+  e.cancelled && (e.ts || 0) < ssvCutoff().getTime() || r.set(t, e)
+ }), lateC.forEach(function(e, t) {
   r.set(t, e)
  }), aC.forEach(function(e, t) {
   r.set(t, e)
+ }), Object.keys(ssvOut).forEach(function(t) {
+  var e = ssvOut[t].body,
+   n = r.get(t);
+  n && Math.max(n.rev || 0, n.edited || 0) >= (e.rev || 0) || r.set(t, Object.assign({}, e, {
+   id: t
+  }))
  }), he.receipts = r
 }
+
+var ssvListen = function() {};
 
 function yP() {
  var r = function(t) {
@@ -925,13 +1021,27 @@ function yP() {
    var n = new Map;
    return t.docs.forEach(function(s) {
     var i = Object.assign({}, s.data());
-    i.id = s.id, n.set(s.id, i)
+    i.id = s.id, ssvPend[s.id] = s.pending, n.set(s.id, i)
    }), n
   };
  bu.push(Kt.collection("items").onSnapshot(function(t) {
   he.items = e(t), he.itemsReady = !0, xt()
- }, r)), bu.push(Kt.collection("receipts").orderBy("ts", "desc").limit(1e3).onSnapshot(function(t) {
-  aC = e(t), he.receiptsReady = !0, ET(), xt()
+ }, r)), ssvListen = function() {
+  var old = ssvRecUnsub,
+   lim = ssvLimit;
+  ssvRecUnsub = Kt.collection("receipts").where("ts", ">=", ssvCutoff().getTime()).orderBy("ts", "desc").limit(lim).onSnapshot(function(t) {
+   if (lim === ssvLimit) {
+    aC = e(t), ssvFull = t.docs.length >= lim, ssvLoadingMore = !1;
+    var first = !he.receiptsReady;
+    he.receiptsReady = !0, ET(), xt(), first && ssvFlush()
+   }
+  }, function(t) {
+   ssvLoadingMore = !1, r(t)
+  }), old && old()
+ }, ssvListen(), bu.push(function() {
+  ssvRecUnsub && ssvRecUnsub(), ssvRecUnsub = null
+ }), bu.push(Kt.collection("receipts").where("late", ">=", ssvCutoff().getTime()).onSnapshot(function(t) {
+  lateC = e(t), ET(), xt()
  }, r)), bu.push(Kt.collection("receipts").where("balance", ">", 0).onSnapshot(function(t) {
   oC = e(t), ET(), xt()
  }, r))
@@ -942,7 +1052,7 @@ function wP() {
   try {
    r()
   } catch {}
- }), bu = [], he.items = new Map, he.receipts = new Map, aC = new Map, oC = new Map, he.itemsReady = !1, he.receiptsReady = !1, he.blocked = !1
+ }), bu = [], he.items = new Map, he.receipts = new Map, aC = new Map, oC = new Map, lateC = new Map, ssvLimit = 1e3, ssvFull = !1, ssvLoadingMore = !1, he.itemsReady = !1, he.receiptsReady = !1, he.blocked = !1
 }
 
 function bT() {
@@ -995,7 +1105,6 @@ function lC() {
   no: null,
   noTouched: !1,
   lines: [],
-  pay: "full",
   paidNow: "",
   given: null,
   taken: null,
@@ -1005,13 +1114,14 @@ function lC() {
   orig: null
  }
 }
-var ssvVersion = "6",
+var ssvVersion = "8",
  ssvTapAt = 0,
  ssvTapEl = null;
 document.addEventListener("pointerdown", function(r) {
  ssvTapAt = Date.now(), ssvTapEl = r.target
 }, !0);
 async function ssvPatch(r, e) {
+ ssvOut[r] && (Object.assign(ssvOut[r].body, e), ssvOutSave());
  await Kt.doc("receipts/" + r).update(e)
 }
 
@@ -1130,7 +1240,7 @@ function ssvStartEdit(r) {
    manual: !0,
    done: !!e.done
   }
- }), ce.prevPaid = lt(r.paid || 0), ce.paidTotal = String(lt(r.paid || 0)), ce.pay = r.balance > 0 ? "part" : "full", ce.paidNow = "", ce.given = r.given === !0 || r.given === !1 ? r.given : null, ce.taken = r.taken === !0 || r.taken === !1 ? r.taken : null, ce.orig = JSON.parse(JSON.stringify(r)), as(), FT("sell"), ssvFocusAdd()
+ }), ce.prevPaid = lt(r.paid || 0), ce.paidTotal = String(lt(r.paid || 0)), ce.paidNow = "", ce.given = r.given === !0 || r.given === !1 ? r.given : null, ce.taken = r.taken === !0 || r.taken === !1 ? r.taken : null, ce.orig = JSON.parse(JSON.stringify(r)), as(), FT("sell"), ssvFocusAdd()
 }
 
 function ssvDebtSheet(r) {
@@ -1369,7 +1479,7 @@ function ssvNameGate() {
 }
 function ST() {
  var r = !!ce.editId;
- H("#view").innerHTML = "<section>" + (r ? '<div class="editing"><span>Changing receipt <b class="serial">No. ' + tn(ce.no) + '</b>. Add items or correct anything, then save.</span><button type="button" class="link" id="s-stop">Stop</button></div>' : "") + '<div class="seg" id="s-type" role="group" aria-label="Price for this receipt"><button type="button" data-v="normal">Normal price</button><button type="button" data-v="wholesale">Wholesale price</button></div><div class="grid2"><label class="f"><span>Customer</span><input id="s-cust" autocomplete="off" list="s-custs" placeholder="Name" value="' + we(ce.customer) + '"></label><label class="f"><span>Receipt no.</span><input id="s-no" class="serial" inputmode="numeric" autocomplete="off"' + (r ? " disabled" : "") + '></label></div><datalist id="s-custs"></datalist><p class="line-note" id="s-owes" hidden></p><label class="f"><span>Phone or address</span><input id="s-info" autocomplete="off" placeholder="Optional" value="' + we(ce.info) + '"></label><label class="f" id="s-addf"><span>Add an item</span><input id="s-pick" type="search" autocomplete="off" enterkeyhint="search" placeholder="Type the item name"></label><ul id="s-picks" class="picks" hidden></ul><p class="hint" id="s-tickhint" hidden>The newest item is on top. Tick the box when an item has been brought out for the customer.</p><ul id="s-lines" class="lines"></ul><div class="sum"><div class="sum-row total"><span>Total</span><output id="s-total"></output></div><div id="s-edrows"' + (r ? "" : " hidden") + '><label class="f"><span>Amount paid so far (GH\xA2)</span><input id="s-paidtotal" inputmode="decimal" autocomplete="off" placeholder="0" value="' + we(ce.paidTotal) + '"></label><p class="hint">It was ' + Xe(ce.prevPaid || 0) + ' before this change. Type the true amount the customer has paid. <button type="button" class="link mini" id="s-payall">Set as paid in full</button></p><div class="sum-row owe"><span id="s-edl">Still owes on this receipt</span><output id="s-edbal"></output></div><div class="sum-row owe" id="s-edallrow" hidden><span>All debt after this</span><output id="s-edall"></output></div></div><div id="s-newpay"' + (r ? " hidden" : "") + '><div class="seg" id="s-pay" role="group" aria-label="Payment"><button type="button" data-v="full">Paid in full</button><button type="button" data-v="part">Owes some or all</button></div><div id="s-part" hidden><label class="f"><span>Paid now (GH\xA2)</span><input id="s-paid" inputmode="decimal" autocomplete="off" placeholder="0" value="' + we(ce.paidNow) + '"></label><div class="sum-row owe"><span>Still owes on this receipt</span><output id="s-bal"></output></div><div class="sum-row owe" id="s-allrow" hidden><span>All debt after this</span><output id="s-all"></output></div></div></div></div><div id="s-stamps">' + ssvStampSegs() + '</div><button type="button" class="btn primary" id="s-save">' + (r ? "Save changes" : "Save receipt") + "</button></section>";
+ H("#view").innerHTML = "<section>" + (r ? '<div class="editing"><span>Changing receipt <b class="serial">No. ' + tn(ce.no) + '</b>. Add items or correct anything, then save.</span><button type="button" class="link" id="s-stop">Stop</button></div>' : "") + '<div class="seg" id="s-type" role="group" aria-label="Price for this receipt"><button type="button" data-v="normal">Normal price</button><button type="button" data-v="wholesale">Wholesale price</button></div><div class="grid2"><label class="f"><span>Customer</span><input id="s-cust" autocomplete="off" list="s-custs" placeholder="Name" value="' + we(ce.customer) + '"></label><label class="f"><span>Receipt no.</span><input id="s-no" class="serial" inputmode="numeric" autocomplete="off"' + (r ? " disabled" : "") + '></label></div><datalist id="s-custs"></datalist><p class="line-note" id="s-owes" hidden></p><label class="f"><span>Phone or address</span><input id="s-info" autocomplete="off" placeholder="Optional" value="' + we(ce.info) + '"></label><label class="f" id="s-addf"><span>Add an item</span><input id="s-pick" type="search" autocomplete="off" enterkeyhint="search" placeholder="Type the item name"></label><ul id="s-picks" class="picks" hidden></ul><p class="hint" id="s-tickhint" hidden>The newest item is on top. Tick the box when an item has been brought out for the customer.</p><ul id="s-lines" class="lines"></ul><div class="sum"><div class="sum-row total"><span>Total</span><output id="s-total"></output></div><div id="s-edrows"' + (r ? "" : " hidden") + '><label class="f"><span>Amount paid so far (GH\xA2)</span><input id="s-paidtotal" inputmode="decimal" autocomplete="off" placeholder="0" value="' + we(ce.paidTotal) + '"></label><p class="hint">It was ' + Xe(ce.prevPaid || 0) + ' before this change. Type the true amount the customer has paid. <button type="button" class="link mini" id="s-payall">Set as paid in full</button></p><div class="sum-row owe"><span id="s-edl">Still owes on this receipt</span><output id="s-edbal"></output></div><div class="sum-row owe" id="s-edallrow" hidden><span>All debt after this</span><output id="s-edall"></output></div></div><div id="s-newpay"' + (r ? " hidden" : "") + '><label class="f"><span>Amount paid so far (GH\xA2)</span><input id="s-paid" inputmode="decimal" enterkeyhint="done" autocomplete="off" placeholder="Type the amount" value="' + we(ce.paidNow) + '"></label><p class="quick"><button type="button" class="link mini" id="s-payfull">Paid in full</button><button type="button" class="link mini" id="s-paynone">Nothing paid yet</button></p><div><div class="sum-row owe"><span>Still owes on this receipt</span><output id="s-bal"></output></div><div class="sum-row owe" id="s-allrow" hidden><span>All debt after this</span><output id="s-all"></output></div></div></div></div><div id="s-stamps">' + ssvStampSegs() + '</div><button type="button" class="btn primary" id="s-save">' + (r ? "Save changes" : "Save receipt") + "</button></section>";
  r && H("#s-stop").addEventListener("click", function() {
   ce = lC(), ST(), RT(), window.scrollTo(0, 0)
  });
@@ -1447,9 +1557,13 @@ function ST() {
  }), H("#s-lines").addEventListener("click", function(e) {
   var t = e.target.closest(".x");
   t && (ce.lines.splice(+t.closest(".line").dataset.i, 1), Au())
- }), H("#s-pay").addEventListener("click", function(e) {
-  var t = e.target.closest("button");
-  t && (ce.pay = t.dataset.v, $m(), Su(), ce.pay === "part" && H("#s-paid").focus())
+ }), H("#s-payfull").addEventListener("click", function() {
+  if (!ce.lines.length) return be("Add at least one item first.");
+  ce.paidNow = String(TP()), H("#s-paid").value = ce.paidNow, Su()
+ }), H("#s-paynone").addEventListener("click", function() {
+  ce.paidNow = "0", H("#s-paid").value = "0", Su()
+ }), H("#s-paid").addEventListener("keydown", function(e) {
+  e.key === "Enter" && (e.preventDefault(), this.blur())
  }), H("#s-paid").addEventListener("input", function() {
   ce.paidNow = this.value, Su()
  }), H("#s-paidtotal").addEventListener("input", function() {
@@ -1463,9 +1577,7 @@ function ST() {
 function $m() {
  Ru("#s-type button").forEach(function(r) {
   r.setAttribute("aria-pressed", String(r.dataset.v === ce.type))
- }), Ru("#s-pay button").forEach(function(r) {
-  r.setAttribute("aria-pressed", String(r.dataset.v === ce.pay))
- }), H("#s-part").hidden = ce.pay !== "part", ssvPaintStamps(H("#s-stamps"), ce)
+ }), ssvPaintStamps(H("#s-stamps"), ce)
 }
 function RT() {
  var r = H("#s-no");
@@ -1574,7 +1686,7 @@ function Su() {
    var n = Math.min(r, Math.max(0, Ze(ce.paidNow) || 0)),
     s = lt(r - n),
     o = H("#s-allrow");
-   H("#s-bal").textContent = Xe(s), o.hidden = !(i > 0 && ce.pay === "part"), H("#s-all").textContent = Xe(i + s)
+   H("#s-bal").textContent = Xe(s), o.hidden = !(i > 0 && s > 0), H("#s-all").textContent = Xe(i + s), Qm || (H("#s-save").textContent = Ze(ce.paidNow) == null ? "Next: enter amount paid" : "Save receipt")
   }
  }
 }
@@ -1607,7 +1719,17 @@ async function vP() {
    if (ptot == null || ptot < 0) return H("#s-paidtotal").focus(), be("Enter the amount paid so far. Type 0 if nothing has been paid.");
    if (lt(ptot) > i) return H("#s-paidtotal").focus(), be("The amount paid is more than the total of " + Xe(i) + ". Correct it.")
   }
-  var payNow = ed ? lt(lt(ptot) - prev) : ce.pay === "part" ? lt(Math.min(i, Math.max(0, Ze(ce.paidNow) || 0))) : i,
+  if (!ed) {
+   var pn = Ze(ce.paidNow),
+    pf = H("#s-paid");
+   if (pn == null || pn < 0) return pf.focus({
+    preventScroll: !0
+   }), pf.scrollIntoView({
+    block: "center"
+   }), be("Now type how much the customer has paid. Type 0 if nothing.");
+   if (lt(pn) > i) return pf.focus(), be("The amount paid is more than the total of " + Xe(i) + ". Correct it.")
+  }
+  var payNow = ed ? lt(lt(ptot) - prev) : lt(Ze(ce.paidNow)),
    a = lt(prev + payNow),
    o = lt(Math.max(0, i - a)),
    u = ce.customer.trim();
@@ -1646,7 +1768,7 @@ async function vP() {
    oldQty = {},
    newQty = {},
    S = H("#s-save");
-  ed && (D.edited = p, (ce.orig.lines || []).forEach(function(ae) {
+  ed && ce.orig.phone && (D.phone = ce.orig.phone), ed && (D.edited = p, (ce.orig.lines || []).forEach(function(ae) {
    ae.itemId && (oldQty[ae.itemId] = (oldQty[ae.itemId] || 0) + (Number(ae.qty) || 0))
   }));
   Qm = !0, S.disabled = !0, S.textContent = "Saving\u2026";
@@ -1708,7 +1830,7 @@ async function vP() {
   } catch (ae) {
    Bi(ae)
   } finally {
-   Qm = !1, S = H("#s-save"), S && (S.disabled = !1, S.textContent = ce.editId ? "Save changes" : "Save receipt")
+   Qm = !1, S = H("#s-save"), S && (S.disabled = !1, S.textContent = "Save changes", ce.editId || Su())
   }
  }
 }
@@ -1747,6 +1869,90 @@ Balance owed: ` + Xe(r.balance) + `
 `
  }), e + `
 Goods sold out are not returnable. Thank you.`
+}
+
+function ssvPhone(r) {
+ var e = String(r || "").match(/(?:\+|00)?\d[\d\s-]{7,16}\d/);
+ if (!e) return "";
+ var t = e[0].replace(/[^\d+]/g, "").replace(/^00/, "+");
+ return t.replace("+", "").length >= 9 ? t : ""
+}
+
+function ssvPhoneFor(r) {
+ var e = ssvPhone(r.phone) || ssvPhone(r.info),
+  t = rt(r.customer);
+ return e || !t || bT().some(function(n) {
+  return rt(n.customer) === t && (e = ssvPhone(n.phone) || ssvPhone(n.info))
+ }), e
+}
+
+function ssvPlain(r) {
+ return String(r).normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\u00d7/g, "x").replace(/[\u2010-\u2015]/g, "-").replace(/[^\n\x20-\x7e]/g, "")
+}
+
+function ssvSmsText(r, e) {
+ var t = r.balance > 0 && !r.cancelled,
+  n = hn.contact.replace("Tel: ", "").split(" / ")[0],
+  s = "GHS ";
+ if (e === "short") return ssvPlain(hn.name + ": receipt " + tn(r.no) + ", " + sr(r.date) + ". Total " + s + gt(r.total) + (r.cancelled ? ". CANCELLED." : t ? ", paid " + gt(r.paid) + ", you owe " + gt(r.balance) + "." : ", paid in full.") + " Thank you. Tel " + n);
+ return ssvPlain(hn.name.toUpperCase() + "\nReceipt " + tn(r.no) + ", " + sr(r.date) + "\n" + (r.customer ? r.customer + "\n" : "") + "\n" + r.lines.map(function(i) {
+  return iC(i) + " x " + i.name + " @ " + is(i.price) + " = " + is(i.amount)
+ }).join("\n") + "\n\nTOTAL: " + s + gt(r.total) + "\n" + (r.cancelled ? "CANCELLED" : t ? "Paid: " + s + gt(r.paid) + "\nYou owe: " + s + gt(r.balance) : "Paid in full") + "\nThank you. Tel " + n)
+}
+
+function ssvWaText(r) {
+ var e = r.balance > 0 && !r.cancelled,
+  t = ssvStampWords(r).map(function(n) {
+   return n.t
+  }).join(", ");
+ return "*" + hn.name.toUpperCase() + "*\n" + hn.location + "\n" + hn.contact + "\n\n*Receipt No. " + tn(r.no) + "*\nDate: " + sr(r.date) + "\nCustomer: " + (r.customer || "Cash customer") + "\n\n" + r.lines.map(function(n) {
+  return "\u2022 " + n.name + "\n   " + iC(n) + " \xD7 " + gt(n.price) + " = *" + gt(n.amount) + "*"
+ }).join("\n") + "\n\n*TOTAL: " + Xe(r.total) + "*\n" + (r.cancelled ? "*CANCELLED*" : "Paid: " + Xe(r.paid) + (e ? "\n*Balance owed: " + Xe(r.balance) + "*" : "\nPaid in full")) + (t ? "\nStatus: " + t : "") + "\n\n_Goods sold out are not returnable. Thank you for buying from us._"
+}
+
+function ssvSmsParts(r) {
+ var e = /[^\n\x20-\x5f\x61-\x7e]/.test(r),
+  t = r.length + (r.match(/[\^{}\\\[\]~|]/g) || []).length;
+ return e ? t <= 70 ? 1 : Math.ceil(t / 67) : t <= 160 ? 1 : Math.ceil(t / 153)
+}
+
+function ssvSendBox(r, e) {
+ var t = e === "sms",
+  n = H("#send-slot"),
+  kind = "full",
+  ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+ n.innerHTML = '<label class="f"><span>Customer\u2019s phone number</span><input id="m-tel" type="tel" inputmode="tel" autocomplete="off" placeholder="024 000 0000" value="' + we(ssvPhoneFor(r)) + '"></label>' + (t ? '<div class="seg" id="m-kind" role="group" aria-label="How much to send"><button type="button" data-v="full">Full receipt</button><button type="button" data-v="short">Total only</button></div>' : "") + '<label class="f"><span>Message</span></label><textarea class="copybox" id="m-text" aria-label="Message"></textarea><p class="hint" id="m-count"></p><a class="btn primary asbtn" id="m-go">' + (t ? "Open in Messages" : "Open in WhatsApp") + "</a>";
+ var link = function() {
+   var a = ssvPhone(H("#m-tel").value),
+    o = H("#m-text").value,
+    u = encodeURIComponent(o),
+    l = H("#m-go");
+   if (t) {
+    l.href = "sms:" + a + (ios ? "&" : "?") + "body=" + u;
+    var B = ssvSmsParts(o);
+    H("#m-count").textContent = "Uses " + B + (B === 1 ? " text" : " texts") + " of this phone\u2019s SMS or airtime. Press send in Messages to finish."
+   } else {
+    var d = a.replace("+", "");
+    d.length === 10 && d.charAt(0) === "0" ? d = "233" + d.slice(1) : d.length === 9 && (d = "233" + d), l.href = "https://wa.me/" + d + "?text=" + u, l.target = "_blank", l.rel = "noopener", H("#m-count").textContent = a ? "" : "With no number, WhatsApp asks you who to send it to."
+   }
+  },
+  fill = function() {
+   H("#m-text").value = t ? ssvSmsText(r, kind) : ssvWaText(r), Ru("#m-kind button").forEach(function(a) {
+    a.setAttribute("aria-pressed", String(a.dataset.v === kind))
+   }), link()
+  };
+ H("#m-tel").addEventListener("input", link), H("#m-text").addEventListener("input", link), t && H("#m-kind").addEventListener("click", function(a) {
+  var o = a.target.closest("button");
+  o && (kind = o.dataset.v, fill())
+ }), H("#m-go").addEventListener("click", function(a) {
+  var o = ssvPhone(H("#m-tel").value);
+  if (t && !o) return a.preventDefault(), H("#m-tel").focus(), be("Enter the customer\u2019s phone number.");
+  o && o !== r.phone && (r.phone = o, ssvPatch(r.id, {
+   phone: o
+  }))
+ }), fill(), n.scrollIntoView({
+  block: "nearest"
+ }), H("#m-tel").value || H("#m-tel").focus()
 }
 
 function SP(r) {
@@ -1826,7 +2032,7 @@ function BC(r0) {
   e = !!window.jspdf,
   live = !r.cancelled,
   t = r.balance > 0 && live,
-  n = '<div id="r-paper">' + bP(r) + "</div>" + (live ? '<p class="hint" id="r-ticks"></p>' + ssvStampSegs() : "") + '<div class="actions">' + (e ? '<button type="button" class="btn primary" data-act="pdf">Share as PDF</button>' : "") + '<button type="button" class="btn' + (e ? "" : " primary") + '" data-act="copy">Copy as text</button><div id="copy-slot"></div>' + (live ? '<button type="button" class="btn" data-act="edit">Add items or change this receipt</button>' : "") + (t ? '<div class="payrow"><label class="f"><span>Payment received (GH\xA2)</span><input id="p-amt" inputmode="decimal" autocomplete="off" value="' + r.balance + '"></label><button type="button" class="btn fit" data-act="pay">Record payment</button></div>' : "") + '<button type="button" class="link" data-act="hist">History of this receipt</button>' + (live ? '<button type="button" class="link danger" data-act="cancel">Cancel this receipt</button>' : "") + "</div>",
+  n = '<div id="r-paper">' + bP(r) + "</div>" + (live ? '<p class="hint" id="r-ticks"></p>' + ssvStampSegs() : "") + '<div class="actions">' + '<button type="button" class="btn primary" data-act="sms">Send by SMS</button><button type="button" class="btn" data-act="wa">Send on WhatsApp</button><div id="send-slot"></div>' + (e ? '<button type="button" class="btn" data-act="pdf">Share as PDF</button>' : "") + '<button type="button" class="btn" data-act="copy">Copy as text</button><div id="copy-slot"></div>' + (live ? '<button type="button" class="btn" data-act="edit">Add items or change this receipt</button>' : "") + (t ? '<div class="payrow"><label class="f"><span>Payment received (GH\xA2)</span><input id="p-amt" inputmode="decimal" autocomplete="off" value="' + r.balance + '"></label><button type="button" class="btn fit" data-act="pay">Record payment</button></div>' : "") + '<button type="button" class="link" data-act="hist">History of this receipt</button>' + (live ? '<button type="button" class="link danger" data-act="cancel">Cancel this receipt</button>' : "") + "</div>",
   ssvX = {
    cust: rt(r.customer),
    rids: [r.id],
@@ -1872,7 +2078,8 @@ function BC(r0) {
   var o = a.target.closest("[data-act]");
   if (!(!o || i)) {
    var u = o.dataset.act;
-   if (u === "hist") ssvHistorySheet({
+   if (u === "sms" || u === "wa") ssvSendBox(r, u);
+   else if (u === "hist") ssvHistorySheet({
     rid: r.id,
     label: "Receipt " + tn(r.no)
    });
@@ -1960,7 +2167,11 @@ function BC(r0) {
  }), paint()
 }
 function RP() {
- H("#view").innerHTML = '<label class="f"><span>Find a receipt</span><input id="h-q" type="search" autocomplete="off" placeholder="Customer name or receipt number"></label><ul id="h-list" class="rows"></ul><p class="hint" id="h-more" hidden></p>', H("#h-q").addEventListener("input", NT), H("#h-list").addEventListener("click", function(r) {
+ H("#view").innerHTML = '<label class="f"><span>Find a receipt</span><input id="h-q" type="search" autocomplete="off" placeholder="Customer name or receipt number"></label><ul id="h-list" class="rows"></ul><button type="button" class="btn" id="h-more" hidden>Show more receipts</button><p class="hint">Receipts stay here for 3 months. One that is not fully paid stays until it is paid.</p>', ssvShow = 100, H("#h-q").addEventListener("input", function() {
+  ssvShow = 100, NT()
+ }), H("#h-more").addEventListener("click", function() {
+  ssvShow += 100, NT()
+ }), H("#h-list").addEventListener("click", function(r) {
   var e = r.target.closest("button[data-id]");
   if (e) {
    var t = he.receipts.get(e.dataset.id);
@@ -1968,6 +2179,8 @@ function RP() {
   }
  })
 }
+
+var ssvShow = 100;
 
 function NT() {
  var r = H("#h-list");
@@ -1979,11 +2192,12 @@ function NT() {
    n = e ? t.filter(function(i) {
     return rt(i.customer).indexOf(e) >= 0 || tn(i.no).indexOf(e) >= 0 || String(i.no) === e
    }) : t;
+  n.length < ssvShow && ssvMore();
   if (!n.length) {
-   r.innerHTML = '<li class="empty">' + (he.receiptsReady ? e ? "No receipt matches that." : "No receipts yet. Saved receipts are kept here." : "Loading receipts\u2026") + "</li>", H("#h-more").hidden = !0;
+   r.innerHTML = '<li class="empty">' + (he.receiptsReady && !ssvLoadingMore ? e ? "No receipt matches that." : "No receipts yet. Saved receipts are kept here." : "Loading receipts\u2026") + "</li>", H("#h-more").hidden = !0;
    return
   }
-  r.innerHTML = n.slice(0, 100).map(function(i) {
+  r.innerHTML = n.slice(0, ssvShow).map(function(i) {
    var a = i.cancelled ? '<span class="d">Cancelled</span>' : i.balance > 0 ? '<span class="d owes">Owes ' + gt(i.balance) + "</span>" : '<span class="d">Paid</span>',
     o = i.cancelled ? "" : ssvStampWords(i).map(function(u) {
      return '<span class="ministamp ' + (u.ok ? "yes" : "no") + '">' + u.t.charAt(0) + u.t.slice(1).toLowerCase() + "</span>"
@@ -1991,7 +2205,7 @@ function NT() {
    return '<li><button type="button" class="rowbtn' + (i.cancelled ? " void" : "") + '" data-id="' + we(i.id) + '"><span class="a">' + we(i.customer || "Cash customer") + '</span><span class="b">' + gt(i.total) + '</span><span class="c">No. ' + tn(i.no) + ", " + sr(i.date) + ", " + Pu(i.priceType).toLowerCase() + (o ? " " + o : "") + "</span>" + a + "</button></li>"
   }).join("");
   var s = H("#h-more");
-  s.hidden = n.length <= 100, s.textContent = "Showing the latest 100. Search to find older ones."
+  s.hidden = n.length <= ssvShow && !ssvFull
  }
 }
 var tC = "all";
@@ -2307,7 +2521,7 @@ function wT(r) {
 }
 
 function FP() {
- va = va || ba(), H("#view").innerHTML = '<label class="f"><span>Day</span><input id="d-day" type="date" value="' + va + '" max="' + ba() + '"></label><button type="button" class="btn" id="d-hist">See the change history</button><div id="d-out"></div>', H("#d-hist").addEventListener("click", function() {
+ va = va || ba(), H("#view").innerHTML = '<label class="f"><span>Day</span><input id="d-day" type="date" value="' + va + '" min="' + DT(ssvCutoff()) + '" max="' + ba() + '"></label><button type="button" class="btn" id="d-hist">See the change history</button><div id="d-out"></div>', H("#d-hist").addEventListener("click", function() {
   ssvHistorySheet({})
  }), H("#d-day").addEventListener("change", function() {
   va = this.value || ba(), xT()
@@ -2317,6 +2531,15 @@ function FP() {
 function xT() {
  var r = H("#d-out");
  if (r) {
+  if (ssvFull) {
+   var w = new Date;
+   w.setDate(w.getDate() - 6);
+   var need = va < DT(w) ? va : DT(w),
+    low = Infinity;
+   aC.forEach(function(u) {
+    u.ts < low && (low = u.ts)
+   }), DT(new Date(low)) >= need && ssvMore()
+  }
   for (var e = wT(va), t = Array.from(e.items.values()).sort(function(u, l) {
     return l.amount - u.amount
    }), n = "", s = 0; s < 7; s++) {
@@ -2361,7 +2584,7 @@ function FT(r) {
 }
 
 function xt() {
- H("#status").textContent = he.mode === "loading" ? "Opening the receipt book\u2026" : he.mode === "signedout" ? "" : he.blocked ? "This login cannot open the shop records. The database rules still need to be set." : navigator.onLine === !1 ? "No network. Receipts are kept on this phone and sent when it comes back." : "", he.mode === "cloud" && rC[he.tab].update()
+ H("#status").textContent = he.mode === "loading" ? "Opening the receipt book\u2026" : he.mode === "signedout" ? "" : he.blocked ? "This login cannot open the shop records. The database rules still need to be set." : navigator.onLine === !1 ? "No network. Receipts are kept on this phone and sent when it comes back." : ssvWaiting() ? ssvWaiting() + (ssvWaiting() === 1 ? " receipt is" : " receipts are") + " safe on this phone but not on the other phones yet. The app keeps trying." : "", he.mode === "cloud" && rC[he.tab].update()
 }
 window.addEventListener("online", xt);
 window.addEventListener("offline", xt);
